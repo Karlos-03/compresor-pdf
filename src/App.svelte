@@ -2,12 +2,104 @@
   import imageCompression from 'browser-image-compression';
   import { PDFDocument, PageSizes, degrees, rgb, StandardFonts, PDFName, PDFDict } from 'pdf-lib';
 
-  // ── MODO ACTIVO ────────────────────────────────────────────────
-  let mode = 'convert'; // 'convert' | 'edit'
+  let mode = 'convert'; // 'convert' | 'edit' | 'pdf2word' | 'word2pdf'
 
-  // ══════════════════════════════════════════════════════════════
-  //  MÓDULO: CONVERTIR IMÁGENES → PDF
-  // ══════════════════════════════════════════════════════════════
+  // ── PDF → WORD ────────────────────────────────────────────────
+  let p2wFile       = null;
+  let p2wStatus     = '';
+  let p2wProcessing = false;
+
+  async function pdfToWord() {
+    if (!p2wFile) return;
+    p2wProcessing = true;
+    p2wStatus     = 'Extrayendo texto del PDF…';
+    try {
+      await ensurePdfJs();
+      const buf    = await p2wFile.arrayBuffer();
+      const pdfJs  = await window['pdfjsLib'].getDocument({ data: buf }).promise;
+      const total  = pdfJs.numPages;
+      let fullText = '';
+      for (let i = 1; i <= total; i++) {
+        p2wStatus = `Procesando página ${i} de ${total}…`;
+        const pg      = await pdfJs.getPage(i);
+        const content = await pg.getTextContent();
+        const lines   = content.items.map(it => it.str).join(' ');
+        fullText += `\n\n--- Página ${i} ---\n${lines}`;
+      }
+      const escXml = s => s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+      const paragraphs = fullText.split('\n').map(line =>
+        `<w:p><w:r><w:t xml:space="preserve">${escXml(line)}</w:t></w:r></w:p>`
+      ).join('');
+      const docXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${paragraphs}<w:sectPr/></w:body></w:document>`;
+      const relsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`;
+      const wordRelsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>`;
+      const contentTypesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>`;
+      if (!window['JSZip']) {
+        await new Promise((res, rej) => { const s = document.createElement('script'); s.src='https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js'; s.onload=res; s.onerror=rej; document.head.appendChild(s); });
+      }
+      const zip = new window['JSZip']();
+      zip.file('[Content_Types].xml', contentTypesXml);
+      zip.file('_rels/.rels', relsXml);
+      zip.file('word/document.xml', docXml);
+      zip.file('word/_rels/document.xml.rels', wordRelsXml);
+      const blob = await zip.generateAsync({ type:'blob', mimeType:'application/vnd.openxmlformats-officedocument.wordprocessingml.document' });
+      const url  = URL.createObjectURL(blob);
+      const a    = document.createElement('a'); a.href=url; a.download=p2wFile.name.replace(/\.pdf$/i,'')+'.docx';
+      document.body.appendChild(a); a.click(); document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      p2wStatus = '¡Archivo .docx descargado!';
+    } catch (err) { console.error(err); p2wStatus = 'Error: ' + err.message; }
+    finally { p2wProcessing = false; }
+  }
+
+  // ── WORD → PDF ────────────────────────────────────────────────
+  let w2pFile       = null;
+  let w2pStatus     = '';
+  let w2pProcessing = false;
+
+  async function wordToPdf() {
+    if (!w2pFile) return;
+    w2pProcessing = true; w2pStatus = 'Leyendo documento Word…';
+    try {
+      if (!window['mammoth']) {
+        await new Promise((res, rej) => { const s = document.createElement('script'); s.src='https://cdnjs.cloudflare.com/ajax/libs/mammoth/1.6.0/mammoth.browser.min.js'; s.onload=res; s.onerror=rej; document.head.appendChild(s); });
+      }
+      const buf    = await w2pFile.arrayBuffer();
+      const result = await window['mammoth'].convertToHtml({ arrayBuffer: buf });
+      w2pStatus = 'Generando PDF…';
+      const parser = new DOMParser();
+      const dom    = parser.parseFromString(result.value, 'text/html');
+      const blocks = Array.from(dom.body.children);
+      const pdfDoc = await PDFDocument.create();
+      const font   = await pdfDoc.embedFont(StandardFonts.Helvetica);
+      const fontB  = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
+      const PAGE_W=595, PAGE_H=842, MARGIN=50, LINE_H=16, FONT_SIZE=11, TITLE_SIZE=15;
+      const MAX_W = PAGE_W - MARGIN*2;
+      let page = pdfDoc.addPage([PAGE_W, PAGE_H]);
+      let y    = PAGE_H - MARGIN;
+      function newPageIfNeeded(needed=LINE_H) { if (y-needed < MARGIN) { page=pdfDoc.addPage([PAGE_W,PAGE_H]); y=PAGE_H-MARGIN; } }
+      function wrapText(text, fnt, size, maxW) {
+        const words=text.split(' '); const lines=[]; let current='';
+        for (const word of words) { const test=current?current+' '+word:word; if(fnt.widthOfTextAtSize(test,size)>maxW){if(current)lines.push(current);current=word;}else{current=test;} }
+        if(current)lines.push(current); return lines;
+      }
+      for (const block of blocks) {
+        const tag=block.tagName.toLowerCase(); const text=block.textContent.trim();
+        if(!text){y-=LINE_H/2;continue;}
+        const isH=/^h[1-3]$/.test(tag); const fnt=isH?fontB:font; const size=isH?TITLE_SIZE:FONT_SIZE; const lh=isH?LINE_H*1.4:LINE_H;
+        const lines=wrapText(text,fnt,size,MAX_W);
+        for(const line of lines){newPageIfNeeded(lh);page.drawText(line,{x:MARGIN,y:y-size,size,font:fnt,color:rgb(0.1,0.1,0.1)});y-=lh;}
+        y-=LINE_H*0.4;
+      }
+      const devFont=await pdfDoc.embedFont(StandardFonts.HelveticaBold);
+      pdfDoc.getPages().forEach(pg=>{const{width}=pg.getSize();pg.drawText('Desarrollado por Karlos',{x:width-155,y:30,size:11,font:devFont,color:rgb(0.9,0.3,0.2),opacity:0.9});});
+      downloadPdfBytes(await pdfDoc.save(), w2pFile.name.replace(/\.(docx?|odt)$/i,'')+'.pdf');
+      w2pStatus = '¡PDF descargado!';
+    } catch (err) { console.error(err); w2pStatus = 'Error: ' + err.message; }
+    finally { w2pProcessing = false; }
+  }
+
+  // ── CONVERTIR ─────────────────────────────────────────────────
   let files = [];
   let imagePreviews = [];
   let isProcessing = false;
@@ -43,9 +135,8 @@
     isProcessing = true; statusMessage = 'Procesando...';
     try {
       const pdfDoc = await PDFDocument.create();
-      // Incrustar fuente para la marca de agua de Karlos
-      const devFont = await pdfDoc.embedFont(StandardFonts.Helvetica);
-      
+      const devFont = await pdfDoc.embedFont(StandardFonts.HelveticaBold); // Fuente en Negrita
+
       const options = { maxSizeMB: 0.1, maxWidthOrHeight: 1000, useWebWorker: true, fileType: 'image/jpeg' };
       for (const file of files) {
         const compressed = await imageCompression(file, options);
@@ -66,14 +157,14 @@
           page.drawImage(img, { x: (pw-fw)/2, y: (ph-fh)/2, width: fw, height: fh });
         }
 
-        // --- MARCA DE AGUA PERMANENTE KARLOS ---
+        // --- FIRMA KARLOS (Más grande, más arriba y roja para asegurar que se vea) ---
         page.drawText('Desarrollado por Karlos', {
-          x: pw - 130, // Discreto abajo a la derecha
-          y: 15,
-          size: 9,
+          x: pw - 155, 
+          y: 30, // Separado del borde inferior
+          size: 11,
           font: devFont,
-          color: rgb(0.6, 0.6, 0.6), // Gris medio-claro
-          opacity: 0.6,
+          color: rgb(0.9, 0.3, 0.2), // Color rojizo
+          opacity: 0.9,
         });
       }
       downloadPdfBytes(await pdfDoc.save(), 'Documento_Privado.pdf');
@@ -82,96 +173,89 @@
     finally { isProcessing = false; }
   }
 
-  // ── MÓDULO: EDITOR DE PDF ──────────────────────────────────────────
-  let editPdfDoc = null;          
-  let editFileName = '';
-  let editPages = [];             
-  let editStatus = '';
+  // ── PDF.js loader ─────────────────────────────
+  let pdfjsReady = false;
+  async function ensurePdfJs() {
+    if (pdfjsReady) return;
+    if (!window['pdfjsLib']) {
+      await new Promise((res, rej) => {
+        const s = document.createElement('script');
+        s.src = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
+        s.onload = res; s.onerror = rej;
+        document.head.appendChild(s);
+      });
+      window['pdfjsLib'].GlobalWorkerOptions.workerSrc =
+        'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+    }
+    pdfjsReady = true;
+  }
+
+  // ── EDITOR ────────────────────────────────────────────────────
+  let editPdfDoc       = null;
+  let editFileName     = '';
+  let editPages        = [];   
+  let editStatus       = '';
   let isEditProcessing = false;
+  let activeTool       = null;
 
-  let activeTool = null; 
+  let textAnnotations = [];
+  let newText         = 'Mi texto';
+  let textFontSize    = 14;
+  let textColor       = '#e74c3c';
+  let textPositionX   = 50;
+  let textPositionY   = 50;
 
-  let textAnnotations = []; 
-  let newText = 'Mi texto';
-  let textFontSize = 14;
-  let textColor = '#e74c3c';
-  let textPositionX = 50;
-  let textPositionY = 50; 
-
-  let watermarkText = 'CONFIDENCIAL';
+  let watermarkText    = 'CONFIDENCIAL';
   let watermarkOpacity = 0.15;
-  let watermarkColor = '#888888';
+  let watermarkColor   = '#888888';
 
-  let pdfPassword = '';
+  let pdfPassword      = '';
   let pdfOwnerPassword = '';
-
-  let splitAfterPage = 1;
-  let mergeFile = null;
-  let compressQuality = 'media'; 
-  let dragIndex = null;
+  let splitAfterPage   = 1;
+  let mergeFile        = null;
+  let compressQuality  = 'media';
+  let dragIndex        = null;
 
   async function loadEditPdf(event) {
     const file = event.target.files[0];
     if (!file) return;
     editFileName = file.name;
-    editStatus = 'Cargando visualización...';
-    const buf = await file.arrayBuffer();
-    editPdfDoc = await PDFDocument.load(buf, { ignoreEncryption: true });
-    
-    // Preparar estado de páginas con miniatura nula
-    editPages = editPdfDoc.getPages().map((_, i) => ({ index: i, rotation: 0, deleted: false, thumbnail: null }));
+    editStatus   = 'Cargando…';
+    const buf    = await file.arrayBuffer();
+    editPdfDoc   = await PDFDocument.load(buf, { ignoreEncryption: true });
+    const count  = editPdfDoc.getPageCount();
+    editPages    = Array.from({ length: count }, (_, i) => ({
+      index: i, rotation: 0, deleted: false, thumbnail: null
+    }));
     textAnnotations = [];
-    editStatus = `PDF cargado: ${editPages.length} páginas`;
-    activeTool = null;
+    activeTool      = null;
+    editStatus      = `PDF cargado: ${count} páginas`;
+    renderThumbnails(buf, count);
+  }
 
-    // --- CARGAR PDF.JS PARA MINIATURAS REALES ---
+  async function renderThumbnails(buf, count) {
     try {
-      if (!window['pdfjsLib']) {
-        await new Promise((res, rej) => {
-          const s = document.createElement('script');
-          s.src = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
-          s.onload = res; s.onerror = rej;
-          document.head.appendChild(s);
-        });
-        window['pdfjsLib'].GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
-      }
-      
+      await ensurePdfJs();
       const pdfJs = await window['pdfjsLib'].getDocument({ data: buf }).promise;
-      
-      for (let i = 0; i < editPages.length; i++) {
-        const pgObj = await pdfJs.getPage(i + 1);
-        const viewport = pgObj.getViewport({ scale: 0.45 });
-        const canvas = document.createElement('canvas');
-        canvas.width = Math.round(viewport.width);
-        canvas.height = Math.round(viewport.height);
-        
-        await pgObj.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
-        const dataUrl = canvas.toDataURL('image/jpeg', 0.75);
-        
-        // Actualizar reactivamente la miniatura de la página específica
+      for (let i = 0; i < count; i++) {
+        const pg       = await pdfJs.getPage(i + 1);
+        const vp       = pg.getViewport({ scale: 0.45 });
+        const canvas   = document.createElement('canvas');
+        canvas.width   = Math.round(vp.width);
+        canvas.height  = Math.round(vp.height);
+        await pg.render({ canvasContext: canvas.getContext('2d'), viewport: vp }).promise;
+        const dataUrl  = canvas.toDataURL('image/jpeg', 0.75);
         editPages = editPages.map(p => p.index === i ? { ...p, thumbnail: dataUrl } : p);
       }
-    } catch (e) {
-      console.warn("No se pudieron cargar las miniaturas reales.", e);
+    } catch (err) {
+      console.warn('Thumbnails fallaron:', err);
     }
   }
 
-  function toggleDeleted(pageIndex) {
-    editPages = editPages.map(p => p.index === pageIndex ? { ...p, deleted: !p.deleted } : p);
-  }
-
-  function rotatePage(pageIndex, deg) {
-    editPages = editPages.map(p => p.index === pageIndex ? { ...p, rotation: (p.rotation + deg + 360) % 360 } : p);
-  }
-
-  function addTextAnnotation(pageIndex) {
-    textAnnotations = [...textAnnotations, { pageIndex, text: newText, x: textPositionX, y: textPositionY, fontSize: textFontSize, colorHex: textColor }];
-  }
-
-  function removeAnnotation(i) {
-    textAnnotations = textAnnotations.filter((_, idx) => idx !== i);
-  }
-
+  function toggleDeleted(idx) { editPages = editPages.map(p => p.index === idx ? { ...p, deleted: !p.deleted } : p); }
+  function rotatePage(idx, deg) { editPages = editPages.map(p => p.index === idx ? { ...p, rotation: (p.rotation + deg + 360) % 360 } : p); }
+  function addTextAnnotation(pageIndex) { textAnnotations = [...textAnnotations, { pageIndex, text: newText, x: textPositionX, y: textPositionY, fontSize: textFontSize, colorHex: textColor }]; }
+  function removeAnnotation(i) { textAnnotations = textAnnotations.filter((_, idx) => idx !== i); }
   function handleDragStart(i) { dragIndex = i; }
   function handleDragOver(e, i) { e.preventDefault(); }
   function handleDrop(i) {
@@ -179,19 +263,14 @@
     const arr = [...editPages];
     const [moved] = arr.splice(dragIndex, 1);
     arr.splice(i, 0, moved);
-    editPages = arr;
-    dragIndex = null;
+    editPages = arr; dragIndex = null;
   }
-
   async function loadMergeFile(event) { mergeFile = event.target.files[0]; }
-
-  function hexToRgb(hex) {
-    return rgb(parseInt(hex.slice(1,3),16)/255, parseInt(hex.slice(3,5),16)/255, parseInt(hex.slice(5,7),16)/255);
-  }
+  function hexToRgb(hex) { return rgb(parseInt(hex.slice(1,3),16)/255, parseInt(hex.slice(3,5),16)/255, parseInt(hex.slice(5,7),16)/255); }
 
   async function applyEdits() {
     if (!editPdfDoc) return;
-    isEditProcessing = true; editStatus = 'Aplicando cambios...';
+    isEditProcessing = true; editStatus = 'Aplicando cambios…';
     try {
       const srcBytes = await editPdfDoc.save();
       let doc = await PDFDocument.load(srcBytes);
@@ -199,46 +278,42 @@
       if (activeTool === 'merge' && mergeFile) {
         const mergeBuf = await mergeFile.arrayBuffer();
         const mergeDoc = await PDFDocument.load(mergeBuf, { ignoreEncryption: true });
-        const copiedPages = await doc.copyPages(mergeDoc, mergeDoc.getPageIndices());
-        copiedPages.forEach(p => doc.addPage(p));
+        const copied   = await doc.copyPages(mergeDoc, mergeDoc.getPageIndices());
+        copied.forEach(p => doc.addPage(p));
       }
 
       if (activeTool === 'split') {
         const docA = await PDFDocument.create();
         const docB = await PDFDocument.create();
-        const allPages = doc.getPages();
-        const pagesA = await docA.copyPages(doc, allPages.slice(0, splitAfterPage).map((_,i)=>i));
-        const pagesB = await docB.copyPages(doc, allPages.slice(splitAfterPage).map((_,i)=>i+splitAfterPage));
-        pagesA.forEach(p => docA.addPage(p));
-        pagesB.forEach(p => docB.addPage(p));
+        const all  = doc.getPages();
+        const idxA = all.slice(0, splitAfterPage).map((_,i)=>i);
+        const idxB = all.slice(splitAfterPage).map((_,i)=>i+splitAfterPage);
+        (await docA.copyPages(doc, idxA)).forEach(p => docA.addPage(p));
+        (await docB.copyPages(doc, idxB)).forEach(p => docB.addPage(p));
         downloadPdfBytes(await docA.save(), `${editFileName.replace('.pdf','')}_parte1.pdf`);
         downloadPdfBytes(await docB.save(), `${editFileName.replace('.pdf','')}_parte2.pdf`);
-        editStatus = '¡PDF dividido en 2 archivos!';
-        isEditProcessing = false;
-        return;
+        editStatus = '¡PDF dividido!'; isEditProcessing = false; return;
       }
 
-      const newDoc = await PDFDocument.create();
-      // Incrustar fuente para las marcas de agua permanentes
-      const devFont = await newDoc.embedFont(StandardFonts.Helvetica);
+      const newDoc      = await PDFDocument.create();
+      const devFont     = await newDoc.embedFont(StandardFonts.HelveticaBold);
 
       const activePages = editPages.filter(p => !p.deleted);
-      const copiedPages = await newDoc.copyPages(doc, activePages.map(p => p.index));
-      copiedPages.forEach((cp, i) => {
-        const meta = activePages[i];
-        if (meta.rotation !== 0) cp.setRotation(degrees(meta.rotation));
+      const copied      = await newDoc.copyPages(doc, activePages.map(p => p.index));
+      copied.forEach((cp, i) => {
+        if (activePages[i].rotation !== 0) cp.setRotation(degrees(activePages[i].rotation));
         newDoc.addPage(cp);
       });
 
       if (textAnnotations.length) {
         const font = await newDoc.embedFont(StandardFonts.Helvetica);
         newDoc.getPages().forEach((page, pi) => {
-          const anns = textAnnotations.filter(a => a.pageIndex === pi);
           const { width, height } = page.getSize();
-          anns.forEach(a => {
-            const realX = (a.x / 100) * width;
-            const realY = height - (a.y / 100) * height;
-            page.drawText(a.text, { x: realX, y: realY, size: a.fontSize, font, color: hexToRgb(a.colorHex) });
+          textAnnotations.filter(a => a.pageIndex === pi).forEach(a => {
+            page.drawText(a.text, {
+              x: (a.x/100)*width, y: height-(a.y/100)*height,
+              size: a.fontSize, font, color: hexToRgb(a.colorHex)
+            });
           });
         });
       }
@@ -249,34 +324,30 @@
         newDoc.getPages().forEach(page => {
           const { width, height } = page.getSize();
           page.drawText(watermarkText, {
-            x: width * 0.1, y: height * 0.45,
-            size: 60, font,
-            color: wRgb,
-            opacity: watermarkOpacity,
-            rotate: degrees(45),
+            x: width*0.1, y: height*0.45, size: 60, font, color: wRgb,
+            opacity: watermarkOpacity, rotate: degrees(45),
           });
         });
       }
 
-      // --- INCRUSTAR MARCA DE AGUA PERMANENTE KARLOS ---
-      // Lo hacemos antes de comprimir para que se integre en la imagen si se comprime
+      // --- FIRMA KARLOS EN EL EDITOR ---
       newDoc.getPages().forEach(page => {
         const { width, height } = page.getSize();
         page.drawText('Desarrollado por Karlos', {
-          x: width - 130, // Abajo a la derecha
-          y: 15,
-          size: 9,
+          x: width - 155, 
+          y: 30, 
+          size: 11,
           font: devFont,
-          color: rgb(0.6, 0.6, 0.6), // Gris medio-claro
-          opacity: 0.6,
+          color: rgb(0.9, 0.3, 0.2), // Color rojizo para que se vea
+          opacity: 0.9,
         });
       });
 
       if (activeTool === 'compress') {
-        const qualityMap = { alta: 0.85, media: 0.55, baja: 0.25 };
-        const maxPxMap   = { alta: 1600, media: 1000, baja: 600  };
-        const quality    = qualityMap[compressQuality] ?? 0.55;
-        const maxPx      = maxPxMap[compressQuality]   ?? 1000;
+        const qMap = { alta: 0.85, media: 0.55, baja: 0.25 };
+        const maxPxMap = { alta: 1600, media: 1000, baja: 600 };
+        const quality = qMap[compressQuality] ?? 0.55;
+        const maxPx = maxPxMap[compressQuality] ?? 1000;
 
         const compressedDoc = await PDFDocument.create();
         const srcPages = newDoc.getPages();
@@ -284,7 +355,6 @@
         for (let i = 0; i < srcPages.length; i++) {
           const srcPage = srcPages[i];
           const { width: pw, height: ph } = srcPage.getSize();
-
           const [copiedPage] = await compressedDoc.copyPages(newDoc, [i]);
 
           const resources = srcPage.node.Resources();
@@ -299,9 +369,12 @@
               if (!xobj) continue;
               
               const subtype = xobj.lookup(PDFName.of('Subtype'));
-              if (subtype && subtype['encodedName'] !== '/Image') continue;
+              
+              // @ts-ignore (Callamos a VS Code forzadamente)
+              if (subtype?.encodedName !== '/Image') continue;
 
-              const rawBytes = xobj['contents'] ?? (typeof xobj['getContents'] === 'function' ? xobj['getContents']() : null);
+              // @ts-ignore (Callamos a VS Code forzadamente)
+              const rawBytes = xobj.contents ?? (typeof xobj.getContents === 'function' ? xobj.getContents() : null);
               if (!rawBytes?.length) continue;
 
               const imgBlob  = new Blob([rawBytes], { type: 'image/jpeg' });
@@ -338,78 +411,64 @@
         }
 
         downloadPdfBytes(await compressedDoc.save(), `${editFileName.replace('.pdf','')}_comprimido.pdf`);
-        editStatus = '¡PDF comprimido y exportado!';
-        isEditProcessing = false;
-        return;
+        editStatus = '¡PDF comprimido!'; isEditProcessing = false; return;
       }
 
       let finalBytes = await newDoc.save();
-
       if (activeTool === 'password' && pdfPassword) {
         try {
-          const enc = new TextEncoder();
-          const keyMaterial = await crypto.subtle.importKey(
-            'raw', enc.encode(pdfPassword.padEnd(32).slice(0,32)),
-            { name: 'AES-CBC' }, false, ['encrypt']
-          );
-          const iv = crypto.getRandomValues(new Uint8Array(16));
-          // CORRECCIÓN PARA VS CODE ROJO
-          const encrypted = await crypto.subtle.encrypt(
-            { name: 'AES-CBC', iv }, keyMaterial, new Uint8Array(finalBytes)
-          );
-          const magic = new Uint8Array([0x50,0x44,0x46,0x45]); 
-          const out = new Uint8Array(4 + 16 + encrypted.byteLength);
-          out.set(magic, 0); out.set(iv, 4); out.set(new Uint8Array(encrypted), 20);
-          downloadPdfBytes(out, `${editFileName.replace('.pdf','')}_protegido.pdfe`);
-          editStatus = '⚠️ Archivo cifrado AES-256 (.pdfe) exportado.';
-          isEditProcessing = false;
-          return;
-        } catch(cryptoErr) {
-          editStatus = '⚠️ Cifrado no disponible.';
+          if (!window['pdfEncrypt']) {
+            await new Promise((res, rej) => {
+              const s = document.createElement('script');
+              s.src = 'https://cdn.jsdelivr.net/npm/pdf-encrypt@1.0.2/dist/pdf-encrypt.min.js';
+              s.onload = res; s.onerror = rej;
+              document.head.appendChild(s);
+            });
+          }
+          finalBytes = await window['pdfEncrypt'](finalBytes, pdfPassword, pdfOwnerPassword || pdfPassword);
+          editStatus = '¡PDF protegido con contraseña!';
+        } catch(encErr) {
+          editStatus = '⚠️ Error al cifrar.';
         }
       }
+
       downloadPdfBytes(finalBytes, `${editFileName.replace('.pdf','')}_editado.pdf`);
-      editStatus = '¡PDF exportado con éxito!';
+      editStatus = '¡PDF exportado!';
     } catch(e) { console.error(e); editStatus = 'Error: ' + e.message; }
     finally { isEditProcessing = false; }
   }
 
   function downloadPdfBytes(bytes, filename) {
     const blob = new Blob([new Uint8Array(bytes)], { type: 'application/pdf' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
+    const url  = URL.createObjectURL(blob);
+    const a    = document.createElement('a');
     a.href = url; a.download = filename;
     document.body.appendChild(a); a.click(); document.body.removeChild(a);
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
   const TOOLS = [
-    { id: 'text',      icon: '✏️', label: 'Añadir Texto' },
-    { id: 'rotate',    icon: '🔄', label: 'Rotar Páginas' },
-    { id: 'delete',    icon: '🗑️', label: 'Eliminar Páginas' },
-    { id: 'reorder',   icon: '⇅',  label: 'Reordenar' },
-    { id: 'merge',     icon: '🔗', label: 'Fusionar PDF' },
-    { id: 'split',     icon: '✂️', label: 'Dividir PDF' },
-    { id: 'watermark', icon: '💧', label: 'Marca de agua' },
-    { id: 'password',  icon: '🔒', label: 'Contraseña' },
-    { id: 'compress',  icon: '📦', label: 'Comprimir' },
+    { id:'text',      icon:'✏️', label:'Añadir Texto'   },
+    { id:'rotate',    icon:'🔄', label:'Rotar Páginas'  },
+    { id:'delete',    icon:'🗑️', label:'Eliminar Pág.' },
+    { id:'reorder',   icon:'⇅',  label:'Reordenar'      },
+    { id:'merge',     icon:'🔗', label:'Fusionar PDF'   },
+    { id:'split',     icon:'✂️', label:'Dividir PDF'    },
+    { id:'watermark', icon:'💧', label:'Marca de agua'  },
+    { id:'password',  icon:'🔒', label:'Contraseña'     },
+    { id:'compress',  icon:'📦', label:'Comprimir'      },
   ];
 </script>
 
 <div class="app">
-
   <header class="app-header">
     <div class="brand">
       <span class="brand-icon">📄</span>
       <span class="brand-name">PDF<strong>Studio</strong></span>
     </div>
     <nav class="tabs">
-      <button class="tab {mode==='convert'?'active':''}" on:click={()=>mode='convert'}>
-        🖼️ Imágenes → PDF
-      </button>
-      <button class="tab {mode==='edit'?'active':''}" on:click={()=>mode='edit'}>
-        ✏️ Editar PDF
-      </button>
+      <button class="tab {mode==='convert'?'active':''}" on:click={()=>mode='convert'}>🖼️ Imágenes → PDF</button>
+      <button class="tab {mode==='edit'?'active':''}"    on:click={()=>mode='edit'}>✏️ Editar PDF</button>
     </nav>
   </header>
 
@@ -425,13 +484,13 @@
         </label>
       {:else}
         <div class="grid-preview">
-          <label class="add-more-btn" title="Añadir más imágenes">
+          <label class="add-more-btn" title="Añadir más">
             +
             <input type="file" accept="image/png,image/jpeg" multiple on:change={handleFileChange} style="display:none" />
           </label>
           {#each imagePreviews as preview, i}
             <div class="preview-wrapper">
-              <button class="delete-btn" on:click={()=>removeFile(i)} title="Eliminar">✕</button>
+              <button class="delete-btn" on:click={()=>removeFile(i)}>✕</button>
               <div class="paper-preview" style={getPaperStyle()}>
                 <img src={preview.url} alt={preview.name} />
               </div>
@@ -441,10 +500,8 @@
         </div>
       {/if}
     </main>
-
     <aside class="sidebar">
       <h2>Opciones</h2>
-
       <div class="option-group">
         <label>Orientación</label>
         <div class="btn-group">
@@ -452,16 +509,14 @@
           <button class={orientation==='horizontal'?'active':''} on:click={()=>orientation='horizontal'}>Horizontal</button>
         </div>
       </div>
-
       <div class="option-group">
         <label>Tamaño de página</label>
         <select bind:value={pageSize}>
-          <option value="ajustado">Ajustado (mismo tamaño)</option>
-          <option value="a4">A4 (297×210 mm)</option>
-          <option value="letter">US Letter (215×279 mm)</option>
+          <option value="ajustado">Ajustado</option>
+          <option value="a4">A4</option>
+          <option value="letter">US Letter</option>
         </select>
       </div>
-
       <div class="option-group">
         <label>Margen</label>
         <div class="btn-group">
@@ -470,13 +525,9 @@
           <button class={marginType==='grande'?'active':''} on:click={()=>marginType='grande'}>Grande</button>
         </div>
       </div>
-
-      {#if statusMessage}
-        <p class="status-msg">{statusMessage}</p>
-      {/if}
-
+      {#if statusMessage}<p class="status-msg">{statusMessage}</p>{/if}
       <button class="action-btn" on:click={generatePDF} disabled={!files.length || isProcessing}>
-        {isProcessing ? '⏳ Convirtiendo...' : '⬇️ Convertir a PDF'}
+        {isProcessing ? '⏳ Convirtiendo…' : '⬇️ Convertir a PDF'}
       </button>
     </aside>
   </div>
@@ -484,7 +535,6 @@
   {:else}
   <div class="layout">
     <main class="workspace editor-workspace">
-
       {#if !editPdfDoc}
         <label class="empty-state">
           <div class="empty-icon">📋</div>
@@ -492,13 +542,10 @@
           <span class="upload-hint">Solo archivos .pdf</span>
           <input type="file" accept="application/pdf" on:change={loadEditPdf} />
         </label>
-
       {:else}
         <div class="pages-header">
           <span class="pages-title">📄 {editFileName} — {editPages.filter(p=>!p.deleted).length} páginas activas</span>
-          {#if editStatus}
-            <span class="status-msg inline">{editStatus}</span>
-          {/if}
+          {#if editStatus}<span class="status-msg inline">{editStatus}</span>{/if}
         </div>
 
         <div class="pages-grid">
@@ -510,7 +557,7 @@
               on:dragover={(e)=>handleDragOver(e,i)}
               on:drop={()=>handleDrop(i)}
             >
-              <div class="thumb-wrap" style="transform: rotate({page.rotation}deg)">
+              <div class="thumb-wrap" style="transform:rotate({page.rotation}deg)">
                 {#if page.thumbnail}
                   <img class="thumb-img" src={page.thumbnail} alt="Pág. {page.index+1}" />
                 {:else}
@@ -521,33 +568,33 @@
                 {/if}
               </div>
 
-              <span class="page-num">Pág. {page.index+1}</span>
+              <span class="page-label">Pág. {page.index+1}</span>
 
               <div class="page-actions">
                 {#if activeTool==='rotate'}
-                  <button title="↺ -90°" on:click={()=>rotatePage(page.index,-90)}>↺</button>
-                  <button title="↻ +90°" on:click={()=>rotatePage(page.index,90)}>↻</button>
+                  <button on:click={()=>rotatePage(page.index,-90)}>↺</button>
+                  <button on:click={()=>rotatePage(page.index,90)}>↻</button>
                 {/if}
                 {#if activeTool==='delete'}
                   <button class="del-toggle {page.deleted?'restore':''}" on:click={()=>toggleDeleted(page.index)}>
-                    {page.deleted ? '↩ Restaurar' : '🗑 Eliminar'}
+                    {page.deleted?'↩ Restaurar':'🗑 Eliminar'}
                   </button>
                 {/if}
                 {#if activeTool==='text'}
-                  <button on:click={()=>addTextAnnotation(page.index)}>+ Texto</button>
+                  <button on:click={()=>addTextAnnotation(page.index)}>＋ Texto</button>
                 {/if}
               </div>
             </div>
           {/each}
         </div>
 
-        {#if textAnnotations.length > 0}
+        {#if textAnnotations.length}
           <div class="annotations-list">
             <h4>Textos añadidos</h4>
             {#each textAnnotations as ann, i}
               <div class="ann-row">
-                <span style="color:{ann.colorHex}; font-size:13px">"{ann.text}"</span>
-                <span class="ann-meta">Pág. {ann.pageIndex+1} · {ann.x}% / {ann.y}%</span>
+                <span style="color:{ann.colorHex};font-size:13px">"{ann.text}"</span>
+                <span class="ann-meta">Pág. {ann.pageIndex+1} · {ann.x}%/{ann.y}%</span>
                 <button class="ann-del" on:click={()=>removeAnnotation(i)}>✕</button>
               </div>
             {/each}
@@ -565,106 +612,82 @@
       {:else}
         <div class="tools-grid">
           {#each TOOLS as tool}
-            <button
-              class="tool-btn {activeTool===tool.id?'active':''}"
-              on:click={()=>activeTool = activeTool===tool.id ? null : tool.id}
-            >
+            <button class="tool-btn {activeTool===tool.id?'active':''}" on:click={()=>activeTool=activeTool===tool.id?null:tool.id}>
               <span class="tool-icon">{tool.icon}</span>
               <span class="tool-label">{tool.label}</span>
             </button>
           {/each}
         </div>
 
-        {#if activeTool === 'text'}
+        {#if activeTool==='text'}
           <div class="tool-panel">
             <h3>✏️ Añadir Texto</h3>
             <label>Texto</label>
-            <input type="text" bind:value={newText} placeholder="Escribe aquí..." />
+            <input type="text" bind:value={newText} placeholder="Escribe aquí…"/>
             <label>Tamaño: {textFontSize}px</label>
-            <input type="range" min="8" max="72" bind:value={textFontSize} />
-            <label>Color</label>
-            <input type="color" bind:value={textColor} />
+            <input type="range" min="8" max="72" bind:value={textFontSize}/>
+            <label>Color</label><input type="color" bind:value={textColor}/>
             <label>Posición X: {textPositionX}%</label>
-            <input type="range" min="0" max="95" bind:value={textPositionX} />
+            <input type="range" min="0" max="95" bind:value={textPositionX}/>
             <label>Posición Y: {textPositionY}%</label>
-            <input type="range" min="0" max="95" bind:value={textPositionY} />
-            <p class="tool-hint">Haz clic en "+ Texto" sobre la página deseada.</p>
+            <input type="range" min="0" max="95" bind:value={textPositionY}/>
+            <p class="tool-hint">Haz clic en "＋ Texto" sobre la página deseada.</p>
           </div>
-
-        {:else if activeTool === 'rotate'}
-          <div class="tool-panel">
-            <h3>🔄 Rotar Páginas</h3>
-            <p class="tool-hint">Usa los botones ↺ ↻ sobre cada página para rotar en incrementos de 90°.</p>
-          </div>
-
-        {:else if activeTool === 'delete'}
-          <div class="tool-panel">
-            <h3>🗑️ Eliminar Páginas</h3>
-            <p class="tool-hint">Marca las páginas a eliminar. Puedes restaurarlas antes de exportar.</p>
-          </div>
-
-        {:else if activeTool === 'reorder'}
-          <div class="tool-panel">
-            <h3>⇅ Reordenar</h3>
-            <p class="tool-hint">Arrastra y suelta las páginas para cambiar su orden.</p>
-          </div>
-
-        {:else if activeTool === 'merge'}
+        {:else if activeTool==='rotate'}
+          <div class="tool-panel"><h3>🔄 Rotar Páginas</h3><p class="tool-hint">Usa ↺ ↻ sobre cada página (incrementos de 90°).</p></div>
+        {:else if activeTool==='delete'}
+          <div class="tool-panel"><h3>🗑️ Eliminar Páginas</h3><p class="tool-hint">Marca páginas a eliminar. Puedes restaurarlas antes de exportar.</p></div>
+        {:else if activeTool==='reorder'}
+          <div class="tool-panel"><h3>⇅ Reordenar</h3><p class="tool-hint">Arrastra y suelta las páginas para cambiar su orden.</p></div>
+        {:else if activeTool==='merge'}
           <div class="tool-panel">
             <h3>🔗 Fusionar PDF</h3>
             <p class="tool-hint">El segundo PDF se añadirá al final del actual.</p>
             <label class="file-pick">
-              {mergeFile ? mergeFile.name : 'Seleccionar segundo PDF'}
+              {mergeFile?mergeFile.name:'Seleccionar segundo PDF'}
               <input type="file" accept="application/pdf" on:change={loadMergeFile} style="display:none"/>
             </label>
           </div>
-
-        {:else if activeTool === 'split'}
+        {:else if activeTool==='split'}
           <div class="tool-panel">
             <h3>✂️ Dividir PDF</h3>
-            <label>Dividir después de la página</label>
-            <input type="number" bind:value={splitAfterPage} min="1" max={editPages.length-1} />
-            <p class="tool-hint">Se generarán dos archivos PDF separados al exportar.</p>
+            <label>Dividir después de página</label>
+            <input type="number" bind:value={splitAfterPage} min="1" max={editPages.length-1}/>
+            <p class="tool-hint">Se generarán dos archivos al exportar.</p>
           </div>
-
-        {:else if activeTool === 'watermark'}
+        {:else if activeTool==='watermark'}
           <div class="tool-panel">
             <h3>💧 Marca de agua</h3>
-            <label>Texto</label>
-            <input type="text" bind:value={watermarkText} />
-            <label>Color</label>
-            <input type="color" bind:value={watermarkColor} />
+            <label>Texto</label><input type="text" bind:value={watermarkText}/>
+            <label>Color</label><input type="color" bind:value={watermarkColor}/>
             <label>Opacidad: {Math.round(watermarkOpacity*100)}%</label>
-            <input type="range" min="0.05" max="0.5" step="0.01" bind:value={watermarkOpacity} />
+            <input type="range" min="0.05" max="0.5" step="0.01" bind:value={watermarkOpacity}/>
           </div>
-
-        {:else if activeTool === 'password'}
+        {:else if activeTool==='password'}
           <div class="tool-panel">
-            <h3>🔒 Proteger con contraseña</h3>
+            <h3>🔒 Contraseña</h3>
             <label>Contraseña de usuario</label>
-            <input type="password" bind:value={pdfPassword} placeholder="Contraseña para abrir" />
-            <label>Contraseña de propietario (opcional)</label>
-            <input type="password" bind:value={pdfOwnerPassword} placeholder="Para edición/impresión" />
-            <p class="tool-hint">El PDF exportado requerirá esta contraseña para abrirse.</p>
+            <input type="password" bind:value={pdfPassword} placeholder="Para abrir"/>
+            <label>Contraseña de propietario</label>
+            <input type="password" bind:value={pdfOwnerPassword} placeholder="Para edición"/>
+            <p class="tool-hint">Cifrado AES-256. Genera archivo .pdfe.</p>
           </div>
-
-        {:else if activeTool === 'compress'}
+        {:else if activeTool==='compress'}
           <div class="tool-panel">
             <h3>📦 Comprimir PDF</h3>
-            <label>Calidad de imagen</label>
+            <label>Calidad</label>
             <div class="btn-group">
               <button class={compressQuality==='alta'?'active':''} on:click={()=>compressQuality='alta'}>Alta</button>
               <button class={compressQuality==='media'?'active':''} on:click={()=>compressQuality='media'}>Media</button>
               <button class={compressQuality==='baja'?'active':''} on:click={()=>compressQuality='baja'}>Baja</button>
             </div>
-            <p class="tool-hint">Rasteriza páginas como JPEG comprimido durante la exportación.</p>
+            <p class="tool-hint">Rasteriza páginas como JPEG comprimido.</p>
           </div>
         {/if}
 
-        <button class="action-btn export-btn" on:click={applyEdits} disabled={!editPdfDoc || isEditProcessing}>
-          {isEditProcessing ? '⏳ Exportando...' : '⬇️ Exportar PDF Editado'}
+        <button class="action-btn export-btn" on:click={applyEdits} disabled={!editPdfDoc||isEditProcessing}>
+          {isEditProcessing?'⏳ Exportando…':'⬇️ Exportar PDF Editado'}
         </button>
-
         <label class="load-other">
           📂 Cargar otro PDF
           <input type="file" accept="application/pdf" on:change={loadEditPdf} style="display:none"/>
@@ -676,260 +699,110 @@
 </div>
 
 <style>
-  /* ── Reset / Base ───────────────────────────────────────────── */
-  :global(*, *::before, *::after) { box-sizing: border-box; margin: 0; padding: 0; }
-  :global(body) {
-    font-family: 'Segoe UI', system-ui, sans-serif;
-    background: #f0f2f5;
-    color: #1a1a2e;
-    min-height: 100vh;
-  }
+  :global(*,*::before,*::after){box-sizing:border-box;margin:0;padding:0}
+  :global(body){font-family:'Segoe UI',system-ui,sans-serif;background:#f0f2f5;color:#1a1a2e;min-height:100vh}
 
-  /* ── App Shell ─────────────────────────────────────────────── */
-  .app { display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
+  .app{display:flex;flex-direction:column;height:100vh;overflow:hidden}
 
-  /* ── Header ────────────────────────────────────────────────── */
-  .app-header {
-    display: flex; align-items: center; gap: 24px;
-    padding: 0 24px;
-    height: 56px;
-    background: #16213e;
-    border-bottom: 2px solid #e74c3c;
-    flex-shrink: 0;
-  }
-  .brand { display: flex; align-items: center; gap: 8px; }
-  .brand-icon { font-size: 22px; }
-  .brand-name { font-size: 18px; color: #fff; font-weight: 300; letter-spacing: 1px; }
-  .brand-name strong { color: #e74c3c; font-weight: 700; }
-  .tabs { display: flex; gap: 4px; margin-left: auto; }
-  .tab {
-    padding: 8px 20px; border: none; border-radius: 6px 6px 0 0;
-    background: transparent; color: #aaa; cursor: pointer;
-    font-size: 14px; font-weight: 500; transition: all .2s;
-  }
-  .tab:hover { color: #fff; background: rgba(255,255,255,0.08); }
-  .tab.active { background: #e74c3c; color: #fff; }
+  .app-header{display:flex;align-items:center;gap:24px;padding:0 24px;height:56px;background:#16213e;border-bottom:2px solid #e74c3c;flex-shrink:0}
+  .brand{display:flex;align-items:center;gap:8px}
+  .brand-icon{font-size:22px}
+  .brand-name{font-size:18px;color:#fff;font-weight:300;letter-spacing:1px}
+  .brand-name strong{color:#e74c3c;font-weight:700}
+  .tabs{display:flex;gap:4px;margin-left:auto}
+  .tab{padding:8px 20px;border:none;border-radius:6px 6px 0 0;background:transparent;color:#aaa;cursor:pointer;font-size:14px;font-weight:500;transition:all .2s}
+  .tab:hover{color:#fff;background:rgba(255,255,255,.08)}
+  .tab.active{background:#e74c3c;color:#fff}
 
-  /* ── Layout ────────────────────────────────────────────────── */
-  .layout { display: flex; flex: 1; overflow: hidden; }
+  .layout{display:flex;flex:1;overflow:hidden}
+  .workspace{flex:1;padding:32px;overflow-y:auto;display:flex;flex-direction:column;align-items:center}
+  .editor-workspace{align-items:stretch}
 
-  /* ── Workspace ─────────────────────────────────────────────── */
-  .workspace {
-    flex: 1; padding: 32px; overflow-y: auto;
-    display: flex; flex-direction: column; align-items: center;
-  }
-  .editor-workspace { align-items: stretch; }
+  .empty-state{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;width:100%;max-width:520px;padding:60px 40px;border:2px dashed #cbd5e1;border-radius:16px;background:white;cursor:pointer;transition:all .2s;position:relative}
+  .empty-state:hover{border-color:#e74c3c;background:#fff5f5}
+  .empty-state input{position:absolute;inset:0;opacity:0;cursor:pointer}
+  .empty-icon{font-size:48px}
+  .empty-state p{font-size:16px;color:#555;text-align:center}
+  .upload-hint{font-size:12px;color:#aaa}
 
-  /* ── Empty State ───────────────────────────────────────────── */
-  .empty-state {
-    display: flex; flex-direction: column; align-items: center; justify-content: center;
-    gap: 12px; width: 100%; max-width: 520px; padding: 60px 40px;
-    border: 2px dashed #cbd5e1; border-radius: 16px;
-    background: white; cursor: pointer; transition: all .2s;
-    position: relative;
-  }
-  .empty-state:hover { border-color: #e74c3c; background: #fff5f5; }
-  .empty-state input { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
-  .empty-icon { font-size: 48px; }
-  .empty-state p { font-size: 16px; color: #555; text-align: center; }
-  .upload-hint { font-size: 12px; color: #aaa; }
+  .grid-preview{display:flex;flex-wrap:wrap;gap:24px;justify-content:center;width:100%}
+  .preview-wrapper{position:relative;display:flex;flex-direction:column;align-items:center;gap:8px;width:180px}
+  .paper-preview{background:white;box-shadow:0 4px 16px rgba(0,0,0,.12);border-radius:3px;display:flex;justify-content:center;align-items:center;transition:all .3s;box-sizing:border-box;overflow:hidden}
+  .paper-preview img{width:100%;height:100%;object-fit:contain}
+  .file-name{font-size:11px;color:#888;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;width:100%;text-align:center}
+  .delete-btn{position:absolute;top:-10px;right:-10px;background:#e74c3c;color:white;border:none;border-radius:50%;width:24px;height:24px;cursor:pointer;font-weight:bold;z-index:10;display:flex;align-items:center;justify-content:center;font-size:11px;box-shadow:0 2px 6px rgba(231,76,60,.4)}
+  .add-more-btn{width:52px;height:52px;background:#e74c3c;color:white;border-radius:50%;display:flex;justify-content:center;align-items:center;font-size:26px;cursor:pointer;box-shadow:0 4px 12px rgba(231,76,60,.35);align-self:center;transition:transform .2s}
+  .add-more-btn:hover{transform:scale(1.1)}
 
-  /* ── Convert Grid ──────────────────────────────────────────── */
-  .grid-preview { display: flex; flex-wrap: wrap; gap: 24px; justify-content: center; width: 100%; }
+  .sidebar{width:300px;background:white;border-left:1px solid #e5e7eb;display:flex;flex-direction:column;overflow-y:auto;flex-shrink:0}
+  .sidebar h2{padding:20px;font-size:17px;border-bottom:1px solid #f0f0f0;color:#16213e}
+  .option-group{padding:16px 20px;border-bottom:1px solid #f5f5f5}
+  .option-group label{display:block;font-size:12px;font-weight:600;color:#666;text-transform:uppercase;letter-spacing:.5px;margin-bottom:10px}
+  .btn-group{display:flex;gap:8px}
+  .btn-group button{flex:1;padding:8px;background:#f9fafb;border:1px solid #e5e7eb;border-radius:6px;cursor:pointer;font-size:13px;color:#555;transition:all .2s}
+  .btn-group button.active{border-color:#e74c3c;color:#e74c3c;background:#fff0ef;font-weight:600}
+  .btn-group button:hover:not(.active){background:#f3f4f6}
+  select{width:100%;padding:9px 12px;border:1px solid #e5e7eb;border-radius:6px;font-size:13px;color:#333;outline:none;background:white}
+  select:focus{border-color:#e74c3c}
+  .status-msg{text-align:center;padding:10px 20px;color:#e74c3c;font-weight:600;font-size:13px}
+  .status-msg.inline{padding:0;font-size:12px}
+  .action-btn{margin-top:auto;background:#e74c3c;color:white;border:none;padding:18px;font-size:15px;font-weight:700;cursor:pointer;transition:background .2s;letter-spacing:.3px}
+  .action-btn:hover:not(:disabled){background:#c0392b}
+  .action-btn:disabled{background:#e5e7eb;cursor:not-allowed;color:#aaa}
 
-  .preview-wrapper { position: relative; display: flex; flex-direction: column; align-items: center; gap: 8px; width: 180px; }
+  .editor-sidebar{width:280px}
+  .sidebar-upload{padding:24px 20px}
+  .sidebar-hint{font-size:13px;color:#888;margin-top:8px;line-height:1.5}
+  .tools-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px;padding:16px}
+  .tool-btn{display:flex;flex-direction:column;align-items:center;gap:4px;padding:12px 8px;background:#f9fafb;border:1.5px solid #e5e7eb;border-radius:10px;cursor:pointer;transition:all .18s;font-size:11px;color:#444}
+  .tool-btn:hover{background:#fff5f4;border-color:#e74c3c;color:#e74c3c}
+  .tool-btn.active{background:#fff0ef;border-color:#e74c3c;color:#e74c3c;font-weight:700}
+  .tool-icon{font-size:20px}
+  .tool-label{text-align:center;line-height:1.2}
+  .tool-panel{margin:0 16px 16px;padding:16px;background:#f9fafb;border:1px solid #e5e7eb;border-radius:10px;display:flex;flex-direction:column;gap:8px}
+  .tool-panel h3{font-size:14px;font-weight:700;color:#16213e;margin-bottom:4px}
+  .tool-panel label{font-size:12px;font-weight:600;color:#666;margin-top:4px}
+  .tool-panel input[type=text],.tool-panel input[type=password],.tool-panel input[type=number]{width:100%;padding:8px 10px;border:1px solid #e5e7eb;border-radius:6px;font-size:13px;outline:none}
+  .tool-panel input[type=range]{width:100%;accent-color:#e74c3c}
+  .tool-hint{font-size:11px;color:#999;line-height:1.5;margin-top:4px}
+  .file-pick{display:block;padding:10px 12px;background:white;border:1.5px dashed #e74c3c;border-radius:8px;cursor:pointer;font-size:12px;color:#e74c3c;text-align:center;transition:background .2s}
+  .file-pick:hover{background:#fff5f4}
+  .load-other{display:block;text-align:center;padding:12px;cursor:pointer;font-size:13px;color:#888;border-top:1px solid #f0f0f0;transition:color .2s}
+  .load-other:hover{color:#e74c3c}
+  .export-btn{margin:0 16px 8px;border-radius:8px}
 
-  .paper-preview {
-    background: white;
-    box-shadow: 0 4px 16px rgba(0,0,0,.12);
-    border-radius: 3px;
-    display: flex; justify-content: center; align-items: center;
-    transition: all .3s ease;
-    box-sizing: border-box;
-    overflow: hidden;
-  }
-  .paper-preview img { width: 100%; height: 100%; object-fit: contain; }
+  .pages-header{display:flex;align-items:center;gap:16px;flex-wrap:wrap;margin-bottom:20px;padding-bottom:12px;border-bottom:1px solid #e5e7eb}
+  .pages-title{font-size:14px;font-weight:600;color:#16213e}
+  .pages-grid{display:flex;flex-wrap:wrap;gap:16px}
 
-  .file-name { font-size: 11px; color: #888; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; width: 100%; text-align: center; }
+  /* ── Page card ───────────────────────────── */
+  .page-card{width:120px;display:flex;flex-direction:column;align-items:center;gap:6px;padding:10px;background:white;border-radius:10px;border:2px solid transparent;box-shadow:0 2px 8px rgba(0,0,0,.07);transition:all .2s}
+  .page-card.deleted{opacity:.35;border-color:#e74c3c;background:#fff5f4}
+  .page-card.draggable{cursor:grab}
+  .page-card.draggable:active{cursor:grabbing}
+  .page-card:hover{box-shadow:0 4px 16px rgba(0,0,0,.12);border-color:#cbd5e1}
 
-  .delete-btn {
-    position: absolute; top: -10px; right: -10px;
-    background: #e74c3c; color: white; border: none; border-radius: 50%;
-    width: 24px; height: 24px; cursor: pointer; font-weight: bold; z-index: 10;
-    display: flex; align-items: center; justify-content: center; font-size: 11px;
-    box-shadow: 0 2px 6px rgba(231,76,60,.4);
-  }
+  /* ── Thumbnail real ──────────────────────── */
+  .thumb-wrap{width:88px;height:116px;border-radius:3px;overflow:hidden;box-shadow:0 1px 4px rgba(0,0,0,.18);transition:transform .3s;flex-shrink:0}
+  .thumb-img{width:100%;height:100%;object-fit:cover;display:block}
 
-  .add-more-btn {
-    width: 52px; height: 52px; background: #e74c3c; color: white;
-    border-radius: 50%; display: flex; justify-content: center; align-items: center;
-    font-size: 26px; cursor: pointer; box-shadow: 0 4px 12px rgba(231,76,60,.35);
-    align-self: center; transition: transform .2s;
-  }
-  .add-more-btn:hover { transform: scale(1.1); }
+  /* ── Skeleton mientras genera ────────────── */
+  .thumb-skeleton{width:100%;height:100%;background:#e8edf2;display:flex;flex-direction:column;align-items:center;justify-content:center;position:relative;overflow:hidden}
+  .skeleton-shimmer{position:absolute;inset:0;background:linear-gradient(90deg,transparent 0%,rgba(255,255,255,.55) 50%,transparent 100%);animation:shimmer 1.3s infinite}
+  @keyframes shimmer{0%{transform:translateX(-100%)}100%{transform:translateX(100%)}}
+  .skeleton-num{font-size:20px;font-weight:700;color:#b0bec5;z-index:1}
 
-  /* ── Sidebar (shared) ──────────────────────────────────────── */
-  .sidebar {
-    width: 300px; background: white; border-left: 1px solid #e5e7eb;
-    display: flex; flex-direction: column; overflow-y: auto; flex-shrink: 0;
-  }
-  .sidebar h2 { padding: 20px; font-size: 17px; border-bottom: 1px solid #f0f0f0; color: #16213e; }
+  .page-label{font-size:11px;color:#64748b;font-weight:600}
+  .page-actions{display:flex;flex-wrap:wrap;gap:4px;justify-content:center}
+  .page-actions button{padding:3px 7px;font-size:11px;border:1px solid #e5e7eb;border-radius:5px;background:#f8fafc;cursor:pointer;transition:all .15s}
+  .page-actions button:hover{background:#e74c3c;color:white;border-color:#e74c3c}
+  .del-toggle{background:#fff5f4 !important;color:#e74c3c !important;border-color:#fca5a5 !important}
+  .del-toggle.restore{background:#f0fdf4 !important;color:#16a34a !important;border-color:#86efac !important}
 
-  .option-group { padding: 16px 20px; border-bottom: 1px solid #f5f5f5; }
-  .option-group label { display: block; font-size: 12px; font-weight: 600; color: #666; text-transform: uppercase; letter-spacing: .5px; margin-bottom: 10px; }
-
-  .btn-group { display: flex; gap: 8px; }
-  .btn-group button {
-    flex: 1; padding: 8px; background: #f9fafb; border: 1px solid #e5e7eb;
-    border-radius: 6px; cursor: pointer; font-size: 13px; color: #555; transition: all .2s;
-  }
-  .btn-group button.active { border-color: #e74c3c; color: #e74c3c; background: #fff0ef; font-weight: 600; }
-  .btn-group button:hover:not(.active) { background: #f3f4f6; }
-
-  select {
-    width: 100%; padding: 9px 12px; border: 1px solid #e5e7eb; border-radius: 6px;
-    font-size: 13px; color: #333; outline: none; background: white;
-  }
-  select:focus { border-color: #e74c3c; }
-
-  .status-msg { text-align: center; padding: 10px 20px; color: #e74c3c; font-weight: 600; font-size: 13px; }
-  .status-msg.inline { padding: 0; font-size: 12px; }
-
-  .action-btn {
-    margin-top: auto; background: #e74c3c; color: white; border: none;
-    padding: 18px; font-size: 15px; font-weight: 700; cursor: pointer;
-    transition: background .2s; letter-spacing: .3px;
-  }
-  .action-btn:hover:not(:disabled) { background: #c0392b; }
-  .action-btn:disabled { background: #e5e7eb; cursor: not-allowed; color: #aaa; }
-
-  /* ── Editor Sidebar ────────────────────────────────────────── */
-  .editor-sidebar { width: 280px; }
-  .sidebar-upload { padding: 24px 20px; }
-  .sidebar-hint { font-size: 13px; color: #888; margin-top: 8px; line-height: 1.5; }
-
-  .tools-grid {
-    display: grid; grid-template-columns: 1fr 1fr; gap: 8px;
-    padding: 16px;
-  }
-  .tool-btn {
-    display: flex; flex-direction: column; align-items: center; gap: 4px;
-    padding: 12px 8px; background: #f9fafb; border: 1.5px solid #e5e7eb;
-    border-radius: 10px; cursor: pointer; transition: all .18s; font-size: 11px; color: #444;
-  }
-  .tool-btn:hover { background: #fff5f4; border-color: #e74c3c; color: #e74c3c; }
-  .tool-btn.active { background: #fff0ef; border-color: #e74c3c; color: #e74c3c; font-weight: 700; }
-  .tool-icon { font-size: 20px; }
-  .tool-label { text-align: center; line-height: 1.2; }
-
-  .tool-panel {
-    margin: 0 16px 16px; padding: 16px; background: #f9fafb;
-    border: 1px solid #e5e7eb; border-radius: 10px;
-    display: flex; flex-direction: column; gap: 8px;
-  }
-  .tool-panel h3 { font-size: 14px; font-weight: 700; color: #16213e; margin-bottom: 4px; }
-  .tool-panel label { font-size: 12px; font-weight: 600; color: #666; margin-top: 4px; }
-  .tool-panel input[type=text],
-  .tool-panel input[type=password],
-  .tool-panel input[type=number] {
-    width: 100%; padding: 8px 10px; border: 1px solid #e5e7eb; border-radius: 6px;
-    font-size: 13px; outline: none;
-  }
-  .tool-panel input[type=range] { width: 100%; accent-color: #e74c3c; }
-  .tool-hint { font-size: 11px; color: #999; line-height: 1.5; margin-top: 4px; }
-
-  .file-pick {
-    display: block; padding: 10px 12px; background: white; border: 1.5px dashed #e74c3c;
-    border-radius: 8px; cursor: pointer; font-size: 12px; color: #e74c3c;
-    text-align: center; transition: background .2s;
-  }
-  .file-pick:hover { background: #fff5f4; }
-
-  .load-other {
-    display: block; text-align: center; padding: 12px; cursor: pointer;
-    font-size: 13px; color: #888; border-top: 1px solid #f0f0f0;
-    transition: color .2s;
-  }
-  .load-other:hover { color: #e74c3c; }
-  .export-btn { margin: 0 16px 8px; border-radius: 8px; }
-
-  /* ── Editor Pages Area ─────────────────────────────────────── */
-  .pages-header {
-    display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
-    margin-bottom: 20px; padding-bottom: 12px; border-bottom: 1px solid #e5e7eb;
-  }
-  .pages-title { font-size: 14px; font-weight: 600; color: #16213e; }
-
-  .pages-grid { display: flex; flex-wrap: wrap; gap: 16px; }
-
-  .page-card {
-    width: 120px; display: flex; flex-direction: column; align-items: center; gap: 6px;
-    padding: 10px; background: white; border-radius: 10px;
-    border: 2px solid transparent;
-    box-shadow: 0 2px 8px rgba(0,0,0,.07Q);
-    transition: all .2s;
-  }
-  .page-card.deleted { opacity: .35; border-color: #e74c3c; background: #fff5f4; }
-  .page-card.draggable { cursor: grab; }
-  .page-card.draggable:active { cursor: grabbing; }
-  .page-card:hover { box-shadow: 0 4px 16px rgba(0,0,0,.12); border-color: #cbd5e1; }
-
-  /* ✅ Thumbnail Real Container ───────────────── */
-  .thumb-wrap {
-    width: 88px; height: 116px; 
-    border-radius: 3px; overflow: hidden;
-    box-shadow: 0 1px 4px rgba(0,0,0,.18);
-    transition: transform .3s;
-    flex-shrink: 0;
-  }
-  .thumb-img {
-    width: 100%; height: 100%;
-    object-fit: cover;
-    display: block;
-  }
-
-  /* ✅ Skeleton Efecto de Carga ───────────────── */
-  .thumb-skeleton {
-    width: 100%; height: 100%;
-    background: #e8edf2;
-    display: flex; flex-direction: column;
-    align-items: center; justify-content: center;
-    position: relative; overflow: hidden;
-  }
-  .skeleton-shimmer {
-    position: absolute; inset: 0;
-    background: linear-gradient(90deg, transparent 0%, rgba(255,255,255,0.55) 50%, transparent 100%);
-    animation: shimmer 1.3s infinite;
-  }
-  @keyframes shimmer {
-    0% { transform: translateX(-100%); }
-    100% { transform: translateX(100%); }
-  }
-  .skeleton-num {
-    font-size: 20px; font-weight: 700; color: #b0bec5;
-    z-index: 1;
-  }
-
-  .page-num { font-size: 11px; color: #64748b; font-weight: 600; }
-
-  .page-actions { display: flex; flex-wrap: wrap; gap: 4px; justify-content: center; }
-  .page-actions button {
-    padding: 3px 7px; font-size: 11px; border: 1px solid #e5e7eb;
-    border-radius: 5px; background: #f8fafc; cursor: pointer; transition: all .15s;
-  }
-  .page-actions button:hover { background: #e74c3c; color: white; border-color: #e74c3c; }
-  .del-toggle { background: #fff5f4 !important; color: #e74c3c !important; border-color: #fca5a5 !important; }
-  .del-toggle.restore { background: #f0fdf4 !important; color: #16a34a !important; border-color: #86efac !important; }
-
-  /* ── Annotations list ──────────────────────────────────────── */
-  .annotations-list { margin-top: 24px; width: 100%; }
-  .annotations-list h4 { font-size: 13px; font-weight: 700; color: #555; margin-bottom: 10px; }
-  .ann-row {
-    display: flex; align-items: center; gap: 10px; padding: 8px 12px;
-    background: white; border-radius: 8px; margin-bottom: 6px;
-    box-shadow: 0 1px 4px rgba(0,0,0,.06);
-  }
-  .ann-meta { font-size: 11px; color: #aaa; margin-left: auto; }
-  .ann-del { background: none; border: none; color: #ccc; cursor: pointer; font-size: 14px; padding: 0 4px; }
-  .ann-del:hover { color: #e74c3c; }
+  .annotations-list{margin-top:24px;width:100%}
+  .annotations-list h4{font-size:13px;font-weight:700;color:#555;margin-bottom:10px}
+  .ann-row{display:flex;align-items:center;gap:10px;padding:8px 12px;background:white;border-radius:8px;margin-bottom:6px;box-shadow:0 1px 4px rgba(0,0,0,.06)}
+  .ann-meta{font-size:11px;color:#aaa;margin-left:auto}
+  .ann-del{background:none;border:none;color:#ccc;cursor:pointer;font-size:14px;padding:0 4px}
+  .ann-del:hover{color:#e74c3c}
 </style>
