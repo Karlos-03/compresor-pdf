@@ -212,9 +212,105 @@
   let pdfPassword      = '';
   let pdfOwnerPassword = '';
   let splitAfterPage   = 1;
-  let mergeFile        = null;
+  let mergeFile        = null;   // usado solo por el editor interno
   let compressQuality  = 'media';
   let dragIndex        = null;
+
+  // ══════════════════════════════════════════════════════════════
+  //  MÓDULO: UNIR PDFs (estilo iLovePDF — hasta 10 archivos)
+  // ══════════════════════════════════════════════════════════════
+  let mergeFiles      = [];
+  let mergeStatus     = '';
+  let mergeProcessing = false;
+  let mergeDragIdx    = null;
+
+  async function addMergeFiles(event) {
+    const selected = Array.from(event.target.files);
+    const remaining = 10 - mergeFiles.length;
+    if (remaining <= 0) return;
+    const toAdd = selected.slice(0, remaining);
+    for (const file of toAdd) {
+      const entry = { file, name: file.name, pageCount: '…', thumbnails: [] };
+      mergeFiles = [...mergeFiles, entry];
+      const idx = mergeFiles.length - 1;
+      loadMergeEntry(file, idx);
+    }
+    event.target.value = '';
+  }
+
+  async function loadMergeEntry(file, idx) {
+    try {
+      await ensurePdfJs();
+      const buf   = await file.arrayBuffer();
+      const pdfJs = await window['pdfjsLib'].getDocument({ data: buf }).promise;
+      const count = pdfJs.numPages;
+      mergeFiles = mergeFiles.map((e, i) => i === idx ? { ...e, pageCount: count } : e);
+      const thumbs = [];
+      const limit  = Math.min(count, 3);
+      for (let p = 1; p <= limit; p++) {
+        const pg  = await pdfJs.getPage(p);
+        const vp  = pg.getViewport({ scale: 0.35 });
+        const cv  = document.createElement('canvas');
+        cv.width  = Math.round(vp.width);
+        cv.height = Math.round(vp.height);
+        await pg.render({ canvasContext: cv.getContext('2d'), viewport: vp }).promise;
+        thumbs.push(cv.toDataURL('image/jpeg', 0.65));
+      }
+      mergeFiles = mergeFiles.map((e, i) => i === idx ? { ...e, thumbnails: thumbs } : e);
+    } catch (err) {
+      console.warn('Error cargando entrada merge:', err);
+      mergeFiles = mergeFiles.map((e, i) => i === idx ? { ...e, pageCount: '?' } : e);
+    }
+  }
+
+  function removeMergeFile(idx) {
+    mergeFiles = mergeFiles.filter((_, i) => i !== idx);
+  }
+
+  function handleMergeDragStart(i) { mergeDragIdx = i; }
+  function handleMergeDragOver(e, i) { e.preventDefault(); }
+  function handleMergeDrop(i) {
+    if (mergeDragIdx === null || mergeDragIdx === i) return;
+    const arr = [...mergeFiles];
+    const [moved] = arr.splice(mergeDragIdx, 1);
+    arr.splice(i, 0, moved);
+    mergeFiles = arr;
+    mergeDragIdx = null;
+  }
+
+  async function executeMerge() {
+    if (mergeFiles.length < 2) { mergeStatus = 'Agrega al menos 2 PDFs.'; return; }
+    mergeProcessing = true;
+    mergeStatus     = 'Uniendo PDFs…';
+    try {
+      const finalDoc = await PDFDocument.create();
+      for (let i = 0; i < mergeFiles.length; i++) {
+        mergeStatus = `Procesando PDF ${i + 1} de ${mergeFiles.length}…`;
+        const buf  = await mergeFiles[i].file.arrayBuffer();
+        const src  = await PDFDocument.load(buf, { ignoreEncryption: true });
+        const pages = await finalDoc.copyPages(src, src.getPageIndices());
+        pages.forEach(p => finalDoc.addPage(p));
+      }
+      const devFont = await finalDoc.embedFont(StandardFonts.HelveticaBold);
+      finalDoc.getPages().forEach(pg => {
+        const { width } = pg.getSize();
+        pg.drawText('Desarrollado por Karlos', {
+          x: width - 155, y: 30, size: 11, font: devFont,
+          color: rgb(0.9, 0.3, 0.2), opacity: 0.9,
+        });
+      });
+      downloadPdfBytes(await finalDoc.save(), 'PDFs_Unidos.pdf');
+      mergeStatus = '¡Listo! ' + mergeFiles.length + ' PDFs unidos correctamente.';
+    } catch (err) {
+      console.error(err);
+      mergeStatus = 'Error: ' + err.message;
+    } finally { mergeProcessing = false; }
+  }
+
+  function resetMerge() {
+    mergeFiles  = [];
+    mergeStatus = '';
+  }
 
   async function loadEditPdf(event) {
     const file = event.target.files[0];
@@ -469,6 +565,7 @@
     <nav class="tabs">
       <button class="tab {mode==='convert'?'active':''}" on:click={()=>mode='convert'}>🖼️ Imágenes → PDF</button>
       <button class="tab {mode==='edit'?'active':''}"    on:click={()=>mode='edit'}>✏️ Editar PDF</button>
+      <button class="tab {mode==='merge'?'active':''}"   on:click={()=>mode='merge'}>🔗 Unir PDFs</button>
     </nav>
   </header>
 
@@ -530,6 +627,102 @@
         {isProcessing ? '⏳ Convirtiendo…' : '⬇️ Convertir a PDF'}
       </button>
     </aside>
+  </div>
+
+  {:else if mode === 'merge'}
+  <!-- ══════════ MODO UNIR PDFs ══════════ -->
+  <div class="merge-shell">
+    <div class="merge-hero">
+      <h1 class="merge-title">🔗 Unir PDFs</h1>
+      <p class="merge-subtitle">Combina hasta <strong>10 archivos PDF</strong> en uno solo. Arrastra para reordenar.</p>
+    </div>
+
+    {#if mergeFiles.length === 0}
+      <!-- Drop zone inicial -->
+      <label class="merge-dropzone">
+        <div class="dz-icon">📂</div>
+        <p class="dz-text">Haz clic o arrastra aquí tus PDFs</p>
+        <span class="dz-hint">Máximo 10 archivos · Solo .pdf</span>
+        <input type="file" accept="application/pdf" multiple on:change={addMergeFiles} />
+      </label>
+    {:else}
+      <!-- Lista de PDFs cargados -->
+      <div class="merge-list">
+        {#each mergeFiles as entry, i}
+          <div
+            class="merge-item"
+            draggable="true"
+            on:dragstart={()=>handleMergeDragStart(i)}
+            on:dragover={(e)=>handleMergeDragOver(e,i)}
+            on:drop={()=>handleMergeDrop(i)}
+          >
+            <!-- Número de orden -->
+            <div class="merge-order">{i + 1}</div>
+
+            <!-- Miniaturas de páginas -->
+            <div class="merge-thumbs">
+              {#if entry.thumbnails.length > 0}
+                {#each entry.thumbnails as thumb, ti}
+                  <img class="merge-thumb-img" src={thumb} alt="p{ti+1}" />
+                {/each}
+                {#if entry.pageCount > 3}
+                  <div class="merge-thumb-more">+{entry.pageCount - 3}</div>
+                {/if}
+              {:else}
+                <!-- Skeleton mientras carga -->
+                {#each [1,2,3] as _}
+                  <div class="merge-thumb-skel"><div class="skeleton-shimmer"></div></div>
+                {/each}
+              {/if}
+            </div>
+
+            <!-- Info del archivo -->
+            <div class="merge-info">
+              <span class="merge-fname">{entry.name}</span>
+              <span class="merge-pages">
+                {#if entry.pageCount === '…'}
+                  <span class="loading-dot">Cargando…</span>
+                {:else}
+                  {entry.pageCount} {entry.pageCount === 1 ? 'página' : 'páginas'}
+                {/if}
+              </span>
+            </div>
+
+            <!-- Drag handle -->
+            <div class="merge-drag-handle" title="Arrastra para reordenar">⠿</div>
+
+            <!-- Eliminar -->
+            <button class="merge-remove" on:click={()=>removeMergeFile(i)} title="Quitar">✕</button>
+          </div>
+        {/each}
+
+        <!-- Añadir más (hasta 10) -->
+        {#if mergeFiles.length < 10}
+          <label class="merge-add-more">
+            <span class="merge-add-icon">＋</span>
+            <span>Añadir más PDFs ({mergeFiles.length}/10)</span>
+            <input type="file" accept="application/pdf" multiple on:change={addMergeFiles} style="display:none"/>
+          </label>
+        {:else}
+          <div class="merge-limit-msg">✓ Límite de 10 PDFs alcanzado</div>
+        {/if}
+      </div>
+
+      <!-- Barra inferior de acciones -->
+      <div class="merge-footer">
+        {#if mergeStatus}
+          <span class="merge-status">{mergeStatus}</span>
+        {/if}
+        <div class="merge-actions">
+          <button class="merge-reset-btn" on:click={resetMerge} disabled={mergeProcessing}>
+            🗑 Limpiar todo
+          </button>
+          <button class="merge-go-btn" on:click={executeMerge} disabled={mergeFiles.length < 2 || mergeProcessing}>
+            {mergeProcessing ? '⏳ Uniendo…' : '⬇️ Unir y descargar PDF'}
+          </button>
+        </div>
+      </div>
+    {/if}
   </div>
 
   {:else}
@@ -805,4 +998,61 @@
   .ann-meta{font-size:11px;color:#aaa;margin-left:auto}
   .ann-del{background:none;border:none;color:#ccc;cursor:pointer;font-size:14px;padding:0 4px}
   .ann-del:hover{color:#e74c3c}
+
+  /* ══════════ MERGE MODULE ══════════ */
+  .merge-shell{flex:1;display:flex;flex-direction:column;align-items:center;padding:32px 24px 0;overflow-y:auto;gap:0}
+  .merge-hero{text-align:center;margin-bottom:28px}
+  .merge-title{font-size:26px;font-weight:700;color:#16213e;margin-bottom:6px}
+  .merge-subtitle{font-size:14px;color:#64748b}
+  .merge-subtitle strong{color:#e74c3c}
+
+  /* Drop zone inicial */
+  .merge-dropzone{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;width:100%;max-width:560px;padding:60px 40px;border:2px dashed #cbd5e1;border-radius:20px;background:white;cursor:pointer;transition:all .2s;position:relative;box-shadow:0 2px 12px rgba(0,0,0,.06)}
+  .merge-dropzone:hover{border-color:#e74c3c;background:#fff5f5;box-shadow:0 4px 20px rgba(231,76,60,.12)}
+  .merge-dropzone input{position:absolute;inset:0;opacity:0;cursor:pointer}
+  .dz-icon{font-size:52px}
+  .dz-text{font-size:17px;color:#374151;font-weight:500}
+  .dz-hint{font-size:12px;color:#9ca3af}
+
+  /* Lista de archivos */
+  .merge-list{width:100%;max-width:760px;display:flex;flex-direction:column;gap:10px;margin-bottom:16px}
+
+  .merge-item{display:flex;align-items:center;gap:12px;background:white;border:1.5px solid #e5e7eb;border-radius:14px;padding:12px 14px;cursor:grab;transition:all .2s;box-shadow:0 1px 6px rgba(0,0,0,.06)}
+  .merge-item:active{cursor:grabbing}
+  .merge-item:hover{border-color:#e74c3c;box-shadow:0 3px 14px rgba(231,76,60,.12)}
+
+  .merge-order{width:28px;height:28px;background:#e74c3c;color:white;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:13px;font-weight:700;flex-shrink:0}
+
+  .merge-thumbs{display:flex;gap:5px;align-items:center;flex-shrink:0}
+  .merge-thumb-img{width:38px;height:50px;object-fit:cover;border-radius:3px;border:1px solid #e5e7eb;box-shadow:0 1px 3px rgba(0,0,0,.1)}
+  .merge-thumb-more{width:38px;height:50px;background:#f1f5f9;border:1px solid #e5e7eb;border-radius:3px;display:flex;align-items:center;justify-content:center;font-size:10px;font-weight:700;color:#64748b}
+  .merge-thumb-skel{width:38px;height:50px;background:#e8edf2;border-radius:3px;position:relative;overflow:hidden}
+  .merge-thumb-skel .skeleton-shimmer{animation:shimmer 1.3s infinite}
+
+  .merge-info{flex:1;min-width:0;display:flex;flex-direction:column;gap:3px}
+  .merge-fname{font-size:13px;font-weight:600;color:#1e293b;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .merge-pages{font-size:12px;color:#94a3b8}
+  .loading-dot{color:#e74c3c}
+
+  .merge-drag-handle{font-size:18px;color:#cbd5e1;cursor:grab;padding:0 4px;user-select:none;flex-shrink:0}
+  .merge-drag-handle:hover{color:#94a3b8}
+
+  .merge-remove{background:none;border:none;color:#cbd5e1;cursor:pointer;font-size:16px;padding:4px 6px;border-radius:6px;transition:all .15s;flex-shrink:0}
+  .merge-remove:hover{background:#fef2f2;color:#e74c3c}
+
+  .merge-add-more{display:flex;align-items:center;gap:10px;padding:14px 16px;border:1.5px dashed #e74c3c;border-radius:14px;background:#fff9f9;cursor:pointer;color:#e74c3c;font-size:14px;font-weight:500;transition:background .2s}
+  .merge-add-more:hover{background:#fff0ef}
+  .merge-add-icon{font-size:20px;font-weight:700}
+  .merge-limit-msg{text-align:center;padding:12px;font-size:13px;color:#16a34a;font-weight:600;background:#f0fdf4;border-radius:10px;border:1px solid #bbf7d0}
+
+  /* Footer de acciones */
+  .merge-footer{width:100%;max-width:760px;display:flex;align-items:center;justify-content:space-between;gap:16px;padding:16px 0 32px;flex-wrap:wrap}
+  .merge-status{font-size:13px;font-weight:600;color:#e74c3c;flex:1}
+  .merge-actions{display:flex;gap:12px;margin-left:auto}
+  .merge-reset-btn{padding:12px 20px;background:white;border:1.5px solid #e5e7eb;border-radius:10px;cursor:pointer;font-size:14px;color:#64748b;font-weight:500;transition:all .2s}
+  .merge-reset-btn:hover:not(:disabled){border-color:#e74c3c;color:#e74c3c;background:#fff5f5}
+  .merge-reset-btn:disabled{opacity:.5;cursor:not-allowed}
+  .merge-go-btn{padding:12px 28px;background:#e74c3c;color:white;border:none;border-radius:10px;cursor:pointer;font-size:15px;font-weight:700;box-shadow:0 4px 14px rgba(231,76,60,.35);transition:all .2s}
+  .merge-go-btn:hover:not(:disabled){background:#c0392b;box-shadow:0 6px 18px rgba(231,76,60,.45);transform:translateY(-1px)}
+  .merge-go-btn:disabled{background:#e5e7eb;color:#aaa;cursor:not-allowed;box-shadow:none;transform:none}
 </style>
